@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
 import { createClient } from "@/lib/supabase/client";
+import { isWithinQueueHours } from "@/lib/queue-hours";
 
 type Business = {
   id: string;
@@ -11,28 +12,20 @@ type Business = {
   open: boolean;
   category: string;
   wait: string;
-  demo?: boolean;
 };
 
-const examples: Business[] = [
-  { id: "demo-cafe", name: "Café Nómada", slug: "cafe-nomada", open: true, category: "Café · San Salvador", wait: "12 min", demo: true },
-  { id: "demo-clinic", name: "Clínica Santa Elena", slug: "clinica-santa-elena", open: true, category: "Salud · San Salvador", wait: "25 min", demo: true },
-  { id: "demo-barber", name: "Casa Barbero", slug: "casa-barbero", open: false, category: "Barbería · Santa Tecla", wait: "Cerrado", demo: true },
-];
-
 function normalizeBusiness(row: Record<string, unknown>, index: number): Business | null {
-  const name = row.name ?? row.business_name ?? row.title ?? row.company_name;
-  const slug = row.slug ?? row.handle;
-  if (typeof name !== "string" || typeof slug !== "string") return null;
-  const status = String(row.status ?? row.state ?? "open").toLowerCase();
-  const open = row.is_open === false || ["closed", "closed_today", "inactive"].includes(status) ? false : true;
+  const name = row.business_name;
+  const slug = row.slug;
+  if (typeof name !== "string" || typeof slug !== "string" || row.is_open !== true || typeof row.opens_at !== "string" || typeof row.closes_at !== "string" || !isWithinQueueHours(row.opens_at, row.closes_at)) return null;
+  const open = true;
   return {
     id: String(row.id ?? slug ?? index),
     name,
     slug,
     open,
-    category: String(row.category ?? row.address ?? "Negocio cercano"),
-    wait: typeof row.wait_minutes === "number" ? `${row.wait_minutes} min` : open ? "Disponible" : "Cerrado",
+    category: String(row.description ?? "Negocio cercano"),
+    wait: "Disponible",
   };
 }
 
@@ -53,17 +46,17 @@ export default function Home() {
     async function loadBusinesses() {
       const supabase = createClient();
       if (!supabase) {
-        if (active) { setBusinesses(examples); setLoading(false); }
+        if (active) { setBusinesses([]); setLoading(false); }
         return;
       }
-      const { data, error } = await supabase.from("queues").select("*").limit(50);
+      const { data, error } = await supabase.from("queues").select("id, business_name, slug, is_open, opens_at, closes_at, description").eq("is_open", true).order("created_at").limit(50);
       if (!active) return;
       if (!error && data) {
         setConnected(true);
         const normalized = data.map((row, index) => normalizeBusiness(row as Record<string, unknown>, index)).filter((row): row is Business => row !== null);
-        setBusinesses(normalized.length ? normalized : []);
+        setBusinesses(normalized);
       } else {
-        setBusinesses(examples);
+        setBusinesses([]);
       }
       setLoading(false);
     }
@@ -133,8 +126,9 @@ export default function Home() {
             <label className="search-box"><span aria-hidden="true">⌕</span><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Busca una empresa o tienda" aria-label="Buscar empresa o tienda" /><kbd>⌘ K</kbd></label>
             <div className="results-header"><span>{search ? "RESULTADOS" : "CERCA DE TI"}</span><span>{connected ? "EN VIVO" : "VISTA PREVIA"} <i className={connected ? "live-dot" : "preview-dot"} /></span></div>
             <div className="business-list" aria-live="polite">
-              {loading ? <div className="empty-state">Buscando lugares…</div> : filtered.length ? filtered.slice(0, 3).map((business) => <Link className="business-row" href={`/q/${business.slug}`} key={business.id}><span className="business-avatar">{business.name.slice(0, 1).toUpperCase()}</span><span className="business-info"><strong>{business.name}</strong><small>{business.category}{business.demo ? " · Ejemplo" : ""}</small></span><span className={business.open ? "business-status" : "business-status closed"}><i />{business.open ? business.wait : "Cerrado"}</span><span className="row-arrow">↗</span></Link>) : <div className="empty-state">No encontramos lugares con “{search}”. Prueba otro nombre.</div>}
+              {loading ? <div className="empty-state">Buscando lugares…</div> : filtered.length ? filtered.slice(0, 3).map((business) => <Link className="business-row" href={`/q/${business.slug}`} key={business.id}><span className="business-avatar">{business.name.slice(0, 1).toUpperCase()}</span><span className="business-info"><strong>{business.name}</strong><small>{business.category}</small></span><span className="business-status"><i />{business.wait}</span><span className="row-arrow">↗</span></Link>) : <div className="empty-state">{connected ? search ? `No encontramos “${search}”. Prueba otro nombre.` : "No hay negocios abiertos en este momento." : "Los locales disponibles aparecerán aquí cuando el servicio esté conectado."}</div>}
             </div>
+            <Link className="search-footnote" href="/turnos"><span>↗</span> Ver todos los locales abiertos</Link>
             <p className="search-footnote"><span>◎</span> Solo puedes unirte a una fila cuando estés a menos de 500 m.</p>
           </div>
           <div className="host-card"><div className="host-decoration">Q<span>0</span></div><div className="host-content"><span className="card-kicker">PARA NEGOCIOS</span><h3>Tu fila también<br />puede ser inteligente.</h3><p>Organiza tus turnos, atiende mejor y deja que tus clientes esperen donde quieran.</p><Link className="button button-lime" href="/login">Soy anfitrión / Gestionar mi fila <span aria-hidden="true">↗</span></Link></div><div className="host-footer"><span>QUEUEZERO PARA EQUIPOS</span><span>→</span></div></div>

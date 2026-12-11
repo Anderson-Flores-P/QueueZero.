@@ -73,11 +73,15 @@ grant select on public.queues, public.tickets to anon, authenticated;
 grant insert, update on public.queues to authenticated;
 grant update on public.tickets to authenticated;
 
--- SECURITY DEFINER permite insertar el ticket sin abrir INSERT directo sobre tickets.
--- La función solo modifica una fila de cola existente y serializa asignaciones por cola.
+-- SECURITY DEFINER permite crear tickets sin abrir INSERT directo sobre tickets.
+-- La zona horaria operativa es America/El_Salvador.
+drop function if exists public.create_atomic_ticket(uuid, text);
+
 create or replace function public.create_atomic_ticket(
   p_queue_id uuid,
-  p_customer_name text
+  p_customer_name text,
+  p_user_lat double precision default null,
+  p_user_lng double precision default null
 )
 returns public.tickets
 language plpgsql
@@ -88,6 +92,9 @@ declare
   v_queue public.queues%rowtype;
   v_ticket public.tickets%rowtype;
   v_number integer;
+  v_local_time time;
+  v_haversine_a double precision;
+  v_distance_meters double precision;
 begin
   if p_customer_name is null or length(btrim(p_customer_name)) = 0 then
     raise exception 'El nombre del cliente es obligatorio.' using errcode = '22023';
@@ -105,8 +112,39 @@ begin
     raise exception 'La fila está cerrada.' using errcode = '55000';
   end if;
 
-  v_number := v_queue.last_ticket_seq + 1;
-  update public.queues set last_ticket_seq = v_number where id = v_queue.id;
+  v_local_time := (now() at time zone 'America/El_Salvador')::time;
+  if v_queue.opens_at <= v_queue.closes_at then
+    if v_local_time < v_queue.opens_at or v_local_time > v_queue.closes_at then
+      raise exception 'Fuera del horario de atención de esta fila' using errcode = '55000';
+    end if;
+  elsif v_local_time < v_queue.opens_at and v_local_time > v_queue.closes_at then
+    -- También admite horarios que cruzan la medianoche, por ejemplo 22:00–06:00.
+    raise exception 'Fuera del horario de atención de esta fila' using errcode = '55000';
+  end if;
+
+  if v_queue.enforce_geofence is true and v_queue.lat is not null and v_queue.lng is not null then
+    if p_user_lat is null or p_user_lng is null then
+      raise exception 'Debes compartir tu ubicación para tomar turno.' using errcode = '22023';
+    end if;
+    if p_user_lat < -90 or p_user_lat > 90 or p_user_lng < -180 or p_user_lng > 180 then
+      raise exception 'Las coordenadas de ubicación no son válidas.' using errcode = '22023';
+    end if;
+
+    v_haversine_a := power(sin(radians(p_user_lat - v_queue.lat) / 2), 2)
+      + cos(radians(v_queue.lat)) * cos(radians(p_user_lat))
+      * power(sin(radians(p_user_lng - v_queue.lng) / 2), 2);
+    v_distance_meters := 2 * 6371000
+      * asin(sqrt(least(1::double precision, greatest(0::double precision, v_haversine_a))));
+
+    if v_distance_meters > coalesce(v_queue.radius_meters, 500) then
+      raise exception 'Debes estar a menos de 500 metros del establecimiento para tomar turno' using errcode = '22023';
+    end if;
+  end if;
+
+  update public.queues
+  set last_ticket_seq = coalesce(last_ticket_seq, 0) + 1
+  where id = v_queue.id
+  returning last_ticket_seq into v_number;
 
   insert into public.tickets (queue_id, ticket_number, ticket_code, customer_name, status)
   values (v_queue.id, v_number, 'T-' || lpad(v_number::text, 3, '0'), btrim(p_customer_name), 'waiting')
@@ -116,8 +154,91 @@ begin
 end;
 $$;
 
-revoke all on function public.create_atomic_ticket(uuid, text) from public;
-grant execute on function public.create_atomic_ticket(uuid, text) to anon, authenticated;
+revoke all on function public.create_atomic_ticket(uuid, text, double precision, double precision) from public;
+grant execute on function public.create_atomic_ticket(uuid, text, double precision, double precision) to anon, authenticated;
+
+-- Cierra el ticket actual y llama al siguiente, serializando operaciones por fila.
+create or replace function public.advance_queue_ticket(
+  p_queue_id uuid,
+  p_current_ticket_id uuid default null,
+  p_resolution text default 'completed'
+)
+returns table (
+  resolved_ticket public.tickets,
+  called_ticket public.tickets
+)
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_queue public.queues%rowtype;
+  v_resolved_ticket public.tickets%rowtype;
+  v_called_ticket public.tickets%rowtype;
+  v_next_ticket_id uuid;
+begin
+  if p_resolution is null or p_resolution not in ('completed', 'no_show') then
+    raise exception 'La resolución debe ser completed o no_show.' using errcode = '22023';
+  end if;
+
+  select q.* into v_queue
+  from public.queues q
+  where q.id = p_queue_id
+  for update;
+
+  if not found then
+    raise exception 'La fila no existe.' using errcode = 'P0002';
+  end if;
+  if v_queue.owner_id is distinct from auth.uid() then
+    raise exception 'No tienes permiso para gestionar esta fila.' using errcode = '42501';
+  end if;
+
+  if p_current_ticket_id is not null then
+    update public.tickets t
+    set status = p_resolution,
+        completed_at = now()
+    where t.id = p_current_ticket_id
+      and t.queue_id = p_queue_id
+      and t.status = 'called'
+    returning t.* into v_resolved_ticket;
+
+    if not found then
+      raise exception 'El ticket actual no existe o ya no está en atención.' using errcode = 'P0002';
+    end if;
+  elsif exists (
+    select 1
+    from public.tickets t
+    where t.queue_id = p_queue_id and t.status = 'called'
+  ) then
+    raise exception 'Ya hay un ticket en atención.' using errcode = '55000';
+  end if;
+
+  select t.id into v_next_ticket_id
+  from public.tickets t
+  where t.queue_id = p_queue_id and t.status = 'waiting'
+  order by t.ticket_number asc
+  limit 1
+  for update;
+
+  if v_next_ticket_id is not null then
+    update public.tickets t
+    set status = 'called',
+        called_at = now()
+    where t.id = v_next_ticket_id
+      and t.queue_id = p_queue_id
+      and t.status = 'waiting'
+    returning t.* into v_called_ticket;
+  end if;
+
+  resolved_ticket := v_resolved_ticket;
+  called_ticket := v_called_ticket;
+  return next;
+  return;
+end;
+$$;
+
+revoke all on function public.advance_queue_ticket(uuid, uuid, text) from public, anon;
+grant execute on function public.advance_queue_ticket(uuid, uuid, text) to authenticated;
 
 -- Bucket público: lectura abierta; cada usuario solo escribe en su carpeta (auth.uid()).
 insert into storage.buckets (id, name, public)
