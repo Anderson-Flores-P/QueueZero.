@@ -4,13 +4,14 @@ import { FormEvent, useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { QRCodeSVG } from "qrcode.react";
 import { createClient } from "@/lib/supabase/client";
+import { getElSalvadorDayWindow } from "@/lib/queue-day";
 
 export type Queue = {
   id: string; owner_id: string; business_name: string; description: string | null; slug: string;
   logo_url: string | null; lat: number | null; lng: number | null; radius_meters: number | null;
   enforce_geofence: boolean; opens_at: string; closes_at: string; is_open: boolean;
 };
-type Ticket = { id: string; ticket_code: string; customer_name: string; status: "waiting" | "called" | "completed" | "no_show"; created_at: string };
+type Ticket = { id: string; ticket_code: string; ticket_number: number; customer_name: string; status: "waiting" | "called" | "completed" | "no_show"; created_at: string; called_at: string | null; completed_at: string | null };
 
 export default function HostDashboard({ userId, initialQueue }: { userId: string; initialQueue: Queue | null }) {
   const [queue, setQueue] = useState(initialQueue);
@@ -22,13 +23,14 @@ export default function HostDashboard({ userId, initialQueue }: { userId: string
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [copied, setCopied] = useState(false);
+  const [confirmCloseDay, setConfirmCloseDay] = useState(false);
   const [logoPreview, setLogoPreview] = useState<string | null>(initialQueue?.logo_url ?? null);
 
   const refresh = useCallback(async () => {
     const supabase = createClient();
     if (!supabase) { setError("Falta configurar la conexión con Supabase."); setLoading(false); return; }
     if (!initialQueue) { setTickets([]); setLoading(false); return; }
-    const { data, error: queryError } = await supabase.from("tickets").select("id, ticket_code, customer_name, status, created_at").eq("queue_id", initialQueue?.id ?? "").order("created_at");
+    const { data, error: queryError } = await supabase.from("tickets").select("id, ticket_code, ticket_number, customer_name, status, created_at, called_at, completed_at").eq("queue_id", initialQueue?.id ?? "").order("ticket_number");
     if (queryError) setError(queryError.message);
     else setTickets((data ?? []) as Ticket[]);
     setLoading(false);
@@ -51,6 +53,19 @@ export default function HostDashboard({ userId, initialQueue }: { userId: string
 
   const current = tickets.find((ticket) => ticket.status === "called") ?? null;
   const waiting = tickets.filter((ticket) => ticket.status === "waiting");
+  const dayWindow = getElSalvadorDayWindow();
+  const todayTickets = tickets.filter((ticket) => ticket.created_at >= dayWindow.start && ticket.created_at < dayWindow.end);
+  const averageMinutes = (durations: number[]) => durations.length ? `${(durations.reduce((total, value) => total + value, 0) / durations.length).toFixed(1)} min` : "—";
+  const waitDurations = todayTickets.flatMap((ticket) => {
+    if (!ticket.called_at) return [];
+    const duration = (new Date(ticket.called_at).getTime() - new Date(ticket.created_at).getTime()) / 60000;
+    return duration >= 0 ? [duration] : [];
+  });
+  const serviceDurations = todayTickets.flatMap((ticket) => {
+    if (ticket.status !== "completed" || !ticket.completed_at || !ticket.called_at) return [];
+    const duration = (new Date(ticket.completed_at).getTime() - new Date(ticket.called_at).getTime()) / 60000;
+    return duration >= 0 ? [duration] : [];
+  });
   const directUrl = queue ? `/q/${queue.slug}` : "";
   const setField = <K extends keyof typeof form>(key: K, value: (typeof form)[K]) => setForm((previous) => ({ ...previous, [key]: value }));
 
@@ -121,6 +136,36 @@ export default function HostDashboard({ userId, initialQueue }: { userId: string
     setBusy(false);
   }
 
+  function exportDayCsv() {
+    if (!queue) return;
+    const columns: (keyof Ticket)[] = ["ticket_code", "customer_name", "status", "created_at", "called_at", "completed_at"];
+    const escapeCsv = (value: unknown) => `"${String(value ?? "").replaceAll('"', '""')}"`;
+    const csv = `\uFEFF${[columns.map(escapeCsv).join(","), ...todayTickets.map((ticket) => columns.map((column) => escapeCsv(ticket[column])).join(","))].join("\r\n")}`;
+    const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `${queue.slug}-jornada-${dayWindow.dayKey}.csv`;
+    link.click();
+    URL.revokeObjectURL(url);
+  }
+
+  async function closeDay() {
+    if (!queue) return;
+    const supabase = createClient();
+    if (!supabase) { setError("Falta configurar la conexión con Supabase."); return; }
+    setBusy(true); setError(""); setNotice("");
+    const { data, error: rpcError } = await supabase.rpc("close_queue_day", { p_queue_id: queue.id });
+    if (rpcError) setError(rpcError.message);
+    else {
+      setQueue({ ...queue, is_open: false });
+      setForm((previous) => ({ ...previous, is_open: false }));
+      setNotice(`Jornada cerrada. ${Number(data ?? 0)} turnos pendientes se marcaron como no presentados.`);
+      setConfirmCloseDay(false);
+      await refresh();
+    }
+    setBusy(false);
+  }
+
   async function copyLink() {
     if (!directUrl) return;
     try { await navigator.clipboard.writeText(new URL(directUrl, window.location.origin).toString()); setCopied(true); window.setTimeout(() => setCopied(false), 1600); }
@@ -143,8 +188,10 @@ export default function HostDashboard({ userId, initialQueue }: { userId: string
         {queue && <p className="location-note">{queue.lat != null && queue.lng != null ? `Ubicación guardada · ${queue.lat.toFixed(4)}, ${queue.lng.toFixed(4)}` : "Aún no guardas la ubicación del local."}</p>}
       </section>
 
-      {queue && <section className="host-panel share-panel"><div className="host-panel-heading"><div><span className="card-kicker">COMPÁRTELO</span><h2>Tu fila, a un escaneo</h2></div><span className="host-step">02</span></div><div className="qr-card"><QRCodeSVG value={directUrl || `/q/${queue.slug}`} size={164} level="M" includeMargin /></div><p className="queue-url">{directUrl || `/q/${queue.slug}`}</p><button type="button" onClick={() => void copyLink()} className="button button-outline copy-link">{copied ? "Enlace copiado ✓" : "Copiar enlace directo"}</button><Link href={`/q/${queue.slug}`} target="_blank" className="open-queue-link">Abrir vista cliente ↗</Link></section>}
+      {queue && <section className="host-panel share-panel"><div className="host-panel-heading"><div><span className="card-kicker">COMPÁRTELO</span><h2>Tu fila, a un escaneo</h2></div><span className="host-step">02</span></div><div className="qr-card"><QRCodeSVG value={directUrl || `/q/${queue.slug}`} size={164} level="M" includeMargin /></div><p className="queue-url">{directUrl || `/q/${queue.slug}`}</p><button type="button" onClick={() => void copyLink()} className="button button-outline copy-link">{copied ? "Enlace copiado ✓" : "Copiar enlace directo"}</button><Link href={`/q/${queue.slug}`} target="_blank" rel="noopener noreferrer" className="open-queue-link">Abrir vista cliente ↗</Link><Link href={`/tv/${queue.slug}`} target="_blank" rel="noopener noreferrer" className="kiosk-open-link">Abrir pantalla TV / Kiosco ↗</Link></section>}
     </div>
+
+    {queue && <section className="host-kpi-panel" aria-label="Indicadores de la jornada actual"><div className="host-kpi-heading"><div><span className="card-kicker">RESUMEN · {dayWindow.dayKey}</span><h2>La jornada en números</h2></div><div className="host-kpi-actions"><button type="button" className="button button-outline" onClick={exportDayCsv}>Exportar jornada (CSV) <span aria-hidden="true">↓</span></button><button type="button" className="host-close-day-button" onClick={() => setConfirmCloseDay(true)} disabled={!queue.is_open}>Cerrar jornada y reiniciar contador</button></div></div><div className="host-kpi-grid"><article className="host-kpi-card"><span>Total emitidos</span><strong>{todayTickets.length}</strong></article><article className="host-kpi-card"><span>Atendidos</span><strong>{todayTickets.filter((ticket) => ticket.status === "completed").length}</strong></article><article className="host-kpi-card"><span>No se presentaron</span><strong>{todayTickets.filter((ticket) => ticket.status === "no_show").length}</strong></article><article className="host-kpi-card"><span>Espera promedio</span><strong>{averageMinutes(waitDurations)}</strong></article><article className="host-kpi-card"><span>Atención promedio</span><strong>{averageMinutes(serviceDurations)}</strong></article></div></section>}
 
     {queue && <section className="live-control"><div className="live-heading"><div><span className="card-kicker">CENTRO DE CONTROL · EN VIVO</span><h2>Turnos de hoy</h2></div><span className="waiting-count"><i />{waiting.length} en espera</span></div>
       <div className="live-grid"><div className="current-ticket"><div><span className="current-label">{current ? "ATENDIENDO AHORA" : "LISTO PARA LLAMAR"}</span><p className="current-code">{current?.ticket_code ?? "—"}</p>{current && <p className="current-name">{current.customer_name}</p>}{!current && <p className="current-name">{waiting.length ? "El siguiente cliente está esperando." : "Cuando llegue alguien, aparecerá aquí."}</p>}</div>{current ? <div className="current-actions"><button disabled={busy} onClick={() => void advance(current.id, "completed")} className="attended-button">✓ Asistió</button><button disabled={busy} onClick={() => void advance(current.id, "no_show")} className="noshow-button">× No se presentó</button></div> : <button disabled={busy || waiting.length === 0} onClick={() => void advance(null)} className="call-next-button">Llamar siguiente <span>→</span></button>}</div>
@@ -153,5 +200,7 @@ export default function HostDashboard({ userId, initialQueue }: { userId: string
     </section>}
 
     {error && <p role="alert" className="host-feedback error">{error}</p>}{notice && <p role="status" className="host-feedback success">{notice}</p>}
+
+    {confirmCloseDay && <div className="close-day-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) setConfirmCloseDay(false); }}><section className="close-day-dialog" role="dialog" aria-modal="true" aria-labelledby="close-day-title"><span className="card-kicker">CONFIRMA LA ACCIÓN</span><h2 id="close-day-title">¿Cerrar la jornada?</h2><p>Los turnos en espera o en atención pasarán a <strong>no presentados</strong> y la fila quedará cerrada. El siguiente día, los turnos comenzarán de nuevo en T-001.</p><div><button className="button button-outline" type="button" disabled={busy} onClick={() => setConfirmCloseDay(false)}>Volver</button><button className="host-close-day-button" type="button" disabled={busy} onClick={() => void closeDay()}>{busy ? "Cerrando…" : "Cerrar jornada"}</button></div></section></div>}
   </section>;
 }

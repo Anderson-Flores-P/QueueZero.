@@ -22,16 +22,27 @@ create table if not exists public.queues (
 create table if not exists public.tickets (
   id uuid primary key default gen_random_uuid(),
   queue_id uuid not null references public.queues (id) on delete cascade,
+  service_day date not null default ((now() at time zone 'America/El_Salvador')::date),
   ticket_number integer not null,
   ticket_code text not null,
   customer_name text not null,
   status text not null check (status in ('waiting', 'called', 'completed', 'no_show')),
   created_at timestamptz default now(),
   called_at timestamptz,
-  completed_at timestamptz,
-  constraint tickets_queue_ticket_number_key unique (queue_id, ticket_number),
-  constraint tickets_queue_ticket_code_key unique (queue_id, ticket_code)
+  completed_at timestamptz
 );
+
+-- Números y códigos vuelven a empezar por jornada, manteniendo su unicidad dentro de cada fecha.
+alter table public.tickets add column if not exists service_day date;
+update public.tickets
+set service_day = ((coalesce(created_at, now()) at time zone 'America/El_Salvador')::date)
+where service_day is null;
+alter table public.tickets alter column service_day set default ((now() at time zone 'America/El_Salvador')::date);
+alter table public.tickets alter column service_day set not null;
+alter table public.tickets drop constraint if exists tickets_queue_ticket_number_key;
+alter table public.tickets drop constraint if exists tickets_queue_ticket_code_key;
+create unique index if not exists tickets_queue_day_ticket_number_key on public.tickets (queue_id, service_day, ticket_number);
+create unique index if not exists tickets_queue_day_ticket_code_key on public.tickets (queue_id, service_day, ticket_code);
 
 create index if not exists tickets_queue_created_at_idx on public.tickets (queue_id, created_at);
 create index if not exists tickets_queue_status_idx on public.tickets (queue_id, status);
@@ -92,6 +103,8 @@ declare
   v_queue public.queues%rowtype;
   v_ticket public.tickets%rowtype;
   v_number integer;
+  v_service_day date;
+  v_daily_max integer;
   v_local_time time;
   v_haversine_a double precision;
   v_distance_meters double precision;
@@ -141,13 +154,19 @@ begin
     end if;
   end if;
 
+  v_service_day := (now() at time zone 'America/El_Salvador')::date;
+  select max(t.ticket_number) into v_daily_max
+  from public.tickets t
+  where t.queue_id = v_queue.id and t.service_day = v_service_day;
+  v_number := coalesce(v_daily_max, 0) + 1;
+
   update public.queues
-  set last_ticket_seq = coalesce(last_ticket_seq, 0) + 1
+  set last_ticket_seq = v_number
   where id = v_queue.id
   returning last_ticket_seq into v_number;
 
-  insert into public.tickets (queue_id, ticket_number, ticket_code, customer_name, status)
-  values (v_queue.id, v_number, 'T-' || lpad(v_number::text, 3, '0'), btrim(p_customer_name), 'waiting')
+  insert into public.tickets (queue_id, service_day, ticket_number, ticket_code, customer_name, status)
+  values (v_queue.id, v_service_day, v_number, 'T-' || lpad(v_number::text, 3, '0'), btrim(p_customer_name), 'waiting')
   returning * into v_ticket;
 
   return v_ticket;
@@ -239,6 +258,46 @@ $$;
 
 revoke all on function public.advance_queue_ticket(uuid, uuid, text) from public, anon;
 grant execute on function public.advance_queue_ticket(uuid, uuid, text) to authenticated;
+
+-- Finaliza los turnos pendientes, cierra la fila y deja listo el contador para la siguiente jornada.
+create or replace function public.close_queue_day(p_queue_id uuid)
+returns integer
+language plpgsql
+set search_path = ''
+as $$
+declare
+  v_queue public.queues%rowtype;
+  v_affected integer;
+begin
+  select q.* into v_queue
+  from public.queues q
+  where q.id = p_queue_id
+  for update;
+
+  if not found then
+    raise exception 'La fila no existe.' using errcode = 'P0002';
+  end if;
+  if v_queue.owner_id is distinct from auth.uid() then
+    raise exception 'No tienes permiso para cerrar esta jornada.' using errcode = '42501';
+  end if;
+
+  update public.tickets t
+  set status = 'no_show',
+      completed_at = now()
+  where t.queue_id = p_queue_id and t.status in ('waiting', 'called');
+  get diagnostics v_affected = row_count;
+
+  update public.queues q
+  set is_open = false,
+      last_ticket_seq = 0
+  where q.id = p_queue_id;
+
+  return v_affected;
+end;
+$$;
+
+revoke all on function public.close_queue_day(uuid) from public, anon;
+grant execute on function public.close_queue_day(uuid) to authenticated;
 
 -- Bucket público: lectura abierta; cada usuario solo escribe en su carpeta (auth.uid()).
 insert into storage.buckets (id, name, public)
