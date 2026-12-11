@@ -11,7 +11,7 @@ export type Queue = {
   logo_url: string | null; lat: number | null; lng: number | null; radius_meters: number | null;
   enforce_geofence: boolean; opens_at: string; closes_at: string; is_open: boolean;
 };
-type Ticket = { id: string; ticket_code: string; ticket_number: number; customer_name: string; status: "waiting" | "called" | "completed" | "no_show"; created_at: string; called_at: string | null; completed_at: string | null };
+type Ticket = { id: string; ticket_code: string; ticket_number: number; customer_name: string; status: "waiting" | "called" | "completed" | "no_show"; created_at: string; called_at: string | null; completed_at: string | null; call_alerted_at: string | null };
 
 export default function HostDashboard({ userId, initialQueue }: { userId: string; initialQueue: Queue | null }) {
   const [queue, setQueue] = useState(initialQueue);
@@ -30,7 +30,7 @@ export default function HostDashboard({ userId, initialQueue }: { userId: string
     const supabase = createClient();
     if (!supabase) { setError("Falta configurar la conexión con Supabase."); setLoading(false); return; }
     if (!initialQueue) { setTickets([]); setLoading(false); return; }
-    const { data, error: queryError } = await supabase.from("tickets").select("id, ticket_code, ticket_number, customer_name, status, created_at, called_at, completed_at").eq("queue_id", initialQueue?.id ?? "").order("ticket_number");
+    const { data, error: queryError } = await supabase.from("tickets").select("id, ticket_code, ticket_number, customer_name, status, created_at, called_at, completed_at, call_alerted_at").eq("queue_id", initialQueue?.id ?? "").order("ticket_number");
     if (queryError) setError(queryError.message);
     else setTickets((data ?? []) as Ticket[]);
     setLoading(false);
@@ -136,6 +136,17 @@ export default function HostDashboard({ userId, initialQueue }: { userId: string
     setBusy(false);
   }
 
+  async function ringCurrentTicket() {
+    if (!queue || !current) return;
+    const supabase = createClient();
+    if (!supabase) { setError("Falta configurar la conexión con Supabase."); return; }
+    setBusy(true); setError(""); setNotice("");
+    const { error: rpcError } = await supabase.rpc("ring_queue_ticket", { p_ticket_id: current.id });
+    if (rpcError) setError(rpcError.message);
+    else setNotice(`Repetí el aviso para ${current.ticket_code}.`);
+    setBusy(false);
+  }
+
   function exportDayCsv() {
     if (!queue) return;
     const columns: (keyof Ticket)[] = ["ticket_code", "customer_name", "status", "created_at", "called_at", "completed_at"];
@@ -194,7 +205,7 @@ export default function HostDashboard({ userId, initialQueue }: { userId: string
     {queue && <section className="host-kpi-panel" aria-label="Indicadores de la jornada actual"><div className="host-kpi-heading"><div><span className="card-kicker">RESUMEN · {dayWindow.dayKey}</span><h2>La jornada en números</h2></div><div className="host-kpi-actions"><button type="button" className="button button-outline" onClick={exportDayCsv}>Exportar jornada (CSV) <span aria-hidden="true">↓</span></button><button type="button" className="host-close-day-button" onClick={() => setConfirmCloseDay(true)} disabled={!queue.is_open}>Cerrar jornada y reiniciar contador</button></div></div><div className="host-kpi-grid"><article className="host-kpi-card"><span>Total emitidos</span><strong>{todayTickets.length}</strong></article><article className="host-kpi-card"><span>Atendidos</span><strong>{todayTickets.filter((ticket) => ticket.status === "completed").length}</strong></article><article className="host-kpi-card"><span>No se presentaron</span><strong>{todayTickets.filter((ticket) => ticket.status === "no_show").length}</strong></article><article className="host-kpi-card"><span>Espera promedio</span><strong>{averageMinutes(waitDurations)}</strong></article><article className="host-kpi-card"><span>Atención promedio</span><strong>{averageMinutes(serviceDurations)}</strong></article></div></section>}
 
     {queue && <section className="live-control"><div className="live-heading"><div><span className="card-kicker">CENTRO DE CONTROL · EN VIVO</span><h2>Turnos de hoy</h2></div><span className="waiting-count"><i />{waiting.length} en espera</span></div>
-      <div className="live-grid"><div className="current-ticket"><div><span className="current-label">{current ? "ATENDIENDO AHORA" : "LISTO PARA LLAMAR"}</span><p className="current-code">{current?.ticket_code ?? "—"}</p>{current && <p className="current-name">{current.customer_name}</p>}{!current && <p className="current-name">{waiting.length ? "El siguiente cliente está esperando." : "Cuando llegue alguien, aparecerá aquí."}</p>}</div>{current ? <div className="current-actions"><button disabled={busy} onClick={() => void advance(current.id, "completed")} className="attended-button">✓ Asistió</button><button disabled={busy} onClick={() => void advance(current.id, "no_show")} className="noshow-button">× No se presentó</button></div> : <button disabled={busy || waiting.length === 0} onClick={() => void advance(null)} className="call-next-button">Llamar siguiente <span>→</span></button>}</div>
+      <div className="live-grid"><div className="current-ticket"><div><span className="current-label">{current ? "ATENDIENDO AHORA" : "LISTO PARA LLAMAR"}</span><p className="current-code">{current?.ticket_code ?? "—"}</p>{current && <p className="current-name">{current.customer_name}</p>}{!current && <p className="current-name">{waiting.length ? "El siguiente cliente está esperando." : "Cuando llegue alguien, aparecerá aquí."}</p>}</div>{current ? <div className="current-actions"><button disabled={busy} onClick={() => void advance(current.id, "completed")} className="attended-button">✓ Asistió</button><button disabled={busy} onClick={() => void advance(current.id, "no_show")} className="noshow-button">× No se presentó</button><button disabled={busy} onClick={() => void ringCurrentTicket()} className="ring-ticket-button">◖)) Repetir aviso al cliente</button></div> : <button disabled={busy || waiting.length === 0} onClick={() => void advance(null)} className="call-next-button">Llamar siguiente <span>→</span></button>}</div>
       <form className="manual-ticket" onSubmit={addManual}><div><span className="card-kicker">MOSTRADOR</span><h3>Agregar turno manual</h3><p>Para clientes que están en el local</p></div><label className="sr-only" htmlFor="manual-customer">Nombre del cliente</label><input id="manual-customer" value={customerName} onChange={(e) => setCustomerName(e.target.value)} placeholder="Nombre del cliente" required maxLength={100} /><button disabled={busy} className="button button-dark" type="submit">Agregar turno <span>+</span></button></form></div>
       <div className="waiting-section"><div className="waiting-title"><h3>Próximos en la fila</h3><span>{waiting.length} turnos</span></div><div className="waiting-list">{loading ? <p className="waiting-empty">Conectando con la fila…</p> : waiting.length === 0 ? <p className="waiting-empty">No hay clientes esperando por ahora.</p> : waiting.map((ticket, index) => <article className="waiting-row" key={ticket.id}><span className="waiting-position">{String(index + 1).padStart(2, "0")}</span><div className="waiting-customer"><strong>{ticket.customer_name}</strong><small>En espera · {new Date(ticket.created_at).toLocaleTimeString("es-SV", { hour: "2-digit", minute: "2-digit" })}</small></div><span className="waiting-code">{ticket.ticket_code}</span></article>)}</div></div>
     </section>}
