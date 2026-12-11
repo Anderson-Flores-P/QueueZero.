@@ -1,89 +1,147 @@
 "use client";
 
 import Link from "next/link";
-import { FormEvent, useCallback, useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { createClient } from "@/lib/supabase/client";
 
-type Queue = { id: string; business_name: string };
-type Ticket = { id: string; ticket_code: string; customer_name: string; status: "waiting" | "called" | "completed" | "no_show"; created_at: string };
-const SAVED_TICKET_KEY = "queuezero_ticket_id";
+type Business = {
+  id: string;
+  name: string;
+  slug: string;
+  open: boolean;
+  category: string;
+  wait: string;
+  demo?: boolean;
+};
 
-export default function HomePage() {
-  const [queue, setQueue] = useState<Queue | null>(null);
-  const [client, setClient] = useState<Ticket | null>(null);
-  const [current, setCurrent] = useState<Ticket | null>(null);
-  const [ahead, setAhead] = useState(0);
-  const [name, setName] = useState("");
+const examples: Business[] = [
+  { id: "demo-cafe", name: "Café Nómada", slug: "cafe-nomada", open: true, category: "Café · San Salvador", wait: "12 min", demo: true },
+  { id: "demo-clinic", name: "Clínica Santa Elena", slug: "clinica-santa-elena", open: true, category: "Salud · San Salvador", wait: "25 min", demo: true },
+  { id: "demo-barber", name: "Casa Barbero", slug: "casa-barbero", open: false, category: "Barbería · Santa Tecla", wait: "Cerrado", demo: true },
+];
+
+function normalizeBusiness(row: Record<string, unknown>, index: number): Business | null {
+  const name = row.name ?? row.business_name ?? row.title ?? row.company_name;
+  const slug = row.slug ?? row.handle;
+  if (typeof name !== "string" || typeof slug !== "string") return null;
+  const status = String(row.status ?? row.state ?? "open").toLowerCase();
+  const open = row.is_open === false || ["closed", "closed_today", "inactive"].includes(status) ? false : true;
+  return {
+    id: String(row.id ?? slug ?? index),
+    name,
+    slug,
+    open,
+    category: String(row.category ?? row.address ?? "Negocio cercano"),
+    wait: typeof row.wait_minutes === "number" ? `${row.wait_minutes} min` : open ? "Disponible" : "Cerrado",
+  };
+}
+
+const steps = [
+  { number: "01", icon: "⌕", title: "Encuentra tu lugar", copy: "Busca el negocio o escanea su código QR para ver su fila." },
+  { number: "02", icon: "◎", title: "Toma tu turno", copy: "Únete cuando estés a menos de 500 metros del lugar." },
+  { number: "03", icon: "↗", title: "Llega justo a tiempo", copy: "Sigue el avance en vivo y recibe el aviso cuando sea tu turno." },
+];
+
+export default function Home() {
+  const [businesses, setBusinesses] = useState<Business[]>([]);
+  const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
-
-  const refresh = useCallback(async (savedId?: string | null) => {
-    const supabase = createClient();
-    if (!supabase) { setError("Falta configurar la conexión con Supabase."); setLoading(false); return; }
-    const { data: queueData, error: queueError } = await supabase.from("queues").select("id, business_name").eq("is_open", true).order("created_at").limit(1).maybeSingle();
-    if (queueError) { setError(queueError.message); setLoading(false); return; }
-    const activeQueue = queueData as Queue | null;
-    setQueue(activeQueue);
-    if (!activeQueue) { setCurrent(null); setClient(null); setLoading(false); return; }
-
-    const { data, error: ticketError } = await supabase.from("tickets").select("id, ticket_code, customer_name, status, created_at").eq("queue_id", activeQueue.id).order("created_at");
-    if (ticketError) { setError(ticketError.message); setLoading(false); return; }
-    const tickets = (data ?? []) as Ticket[];
-    setCurrent(tickets.find((ticket) => ticket.status === "called") ?? null);
-    const id = savedId === undefined ? window.localStorage.getItem(SAVED_TICKET_KEY) : savedId;
-    const mine = id ? tickets.find((ticket) => ticket.id === id) ?? null : null;
-    setClient(mine);
-    if (!mine || mine.status === "no_show" || mine.status === "completed") {
-      if (mine?.status === "no_show") setNotice("Tu turno pasó porque no te presentaste. Genera un nuevo ticket.");
-      if (mine?.status === "completed") setNotice("Tu turno ya fue atendido. ¡Gracias!");
-      if (mine) window.localStorage.removeItem(SAVED_TICKET_KEY);
-      setAhead(0);
-    } else {
-      setNotice("");
-      setAhead(tickets.filter((ticket) => ticket.status === "waiting" && ticket.created_at < mine.created_at).length);
-    }
-    setError(""); setLoading(false);
-  }, []);
+  const [connected, setConnected] = useState(false);
 
   useEffect(() => {
-    void refresh(window.localStorage.getItem(SAVED_TICKET_KEY));
-    const supabase = createClient();
-    if (!supabase) return;
-    const channel = supabase.channel("public-ticket-updates")
-      .on("postgres_changes", { event: "*", schema: "public", table: "tickets" }, () => { void refresh(); })
-      .on("postgres_changes", { event: "*", schema: "public", table: "queues" }, () => { void refresh(); })
-      .subscribe();
-    return () => { void supabase.removeChannel(channel); };
-  }, [refresh]);
+    let active = true;
+    async function loadBusinesses() {
+      const supabase = createClient();
+      if (!supabase) {
+        if (active) { setBusinesses(examples); setLoading(false); }
+        return;
+      }
+      const { data, error } = await supabase.from("queues").select("*").limit(50);
+      if (!active) return;
+      if (!error && data) {
+        setConnected(true);
+        const normalized = data.map((row, index) => normalizeBusiness(row as Record<string, unknown>, index)).filter((row): row is Business => row !== null);
+        setBusinesses(normalized.length ? normalized : []);
+      } else {
+        setBusinesses(examples);
+      }
+      setLoading(false);
+    }
+    void loadBusinesses();
+    return () => { active = false; };
+  }, []);
 
-  async function getTicket(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!queue || !name.trim()) return;
-    const supabase = createClient();
-    if (!supabase) { setError("Falta configurar la conexión con Supabase."); return; }
-    setBusy(true); setError(""); setNotice("");
-    const { data, error: rpcError } = await supabase.rpc("create_atomic_ticket", { p_queue_id: queue.id, p_customer_name: name.trim() });
-    const ticket = (Array.isArray(data) ? data[0] : data) as Ticket | null;
-    if (rpcError || !ticket) { setError(rpcError?.message ?? "No se pudo crear el turno."); setBusy(false); return; }
-    window.localStorage.setItem(SAVED_TICKET_KEY, ticket.id);
-    setName(""); setNotice("Tu turno está listo.");
-    await refresh(ticket.id); setBusy(false);
-  }
+  const filtered = useMemo(() => {
+    const term = search.trim().toLocaleLowerCase("es");
+    return businesses.filter((business) => !term || `${business.name} ${business.category}`.toLocaleLowerCase("es").includes(term));
+  }, [businesses, search]);
 
-  const cardTone = client?.status === "called" ? "border-emerald-300 bg-emerald-50 text-emerald-950" : client?.status === "no_show" ? "border-rose-300 bg-rose-50 text-rose-950" : "border-lime-200 bg-white text-stone-950";
   return (
-    <main className="min-h-screen bg-stone-50 px-5 py-6 text-stone-950 sm:px-8 sm:py-10"><div className="mx-auto max-w-3xl">
-      <header className="flex items-center justify-between"><Link href="/" className="text-lg font-extrabold tracking-tight">queue<span className="font-medium text-stone-500">zero</span></Link><span className="text-xs font-semibold uppercase tracking-[.14em] text-stone-400">Turnos en vivo</span></header>
-      <section className="mt-12 rounded-3xl border border-stone-200 bg-white p-6 shadow-sm sm:mt-16 sm:p-10">
-        <p className="text-xs font-bold uppercase tracking-[.18em] text-stone-500">{queue?.business_name ?? "Turnos en vivo"}</p><h1 className="mt-3 text-3xl font-bold tracking-tight sm:text-5xl">Espera donde quieras.</h1><p className="mt-3 text-sm text-stone-600 sm:text-base">Toma tu turno y te avisaremos cuando sea tu momento.</p>
-        <div key={current?.id ?? "no-current-ticket"} className="ticket-arrive mt-8 rounded-2xl bg-stone-950 p-6 text-white sm:p-8"><p className="text-xs font-semibold uppercase tracking-[.16em] text-stone-400">Atendiendo ahora</p><p className="mt-3 text-5xl font-bold tracking-tight sm:text-6xl">{current?.ticket_code ?? "Ninguno"}</p>{current && <p className="mt-2 text-sm text-stone-300">{current.customer_name}</p>}</div>
-        {client ? <div key={`${client.id}-${client.status}`} className={`ticket-arrive mt-5 rounded-2xl border p-6 transition-colors sm:p-8 ${cardTone} ${client.status === "called" ? "ticket-called" : ""}`} aria-live="polite"><p className="text-xs font-bold uppercase tracking-[.16em] opacity-70">Tu ticket</p><p className="mt-2 text-4xl font-bold tracking-tight">{client.ticket_code}</p><p className="mt-2 text-sm font-semibold">{client.status === "called" ? "¡Es tu turno! Pasa ahora" : client.status === "no_show" ? "Tu turno pasó porque no te presentaste. Genera un nuevo ticket" : client.status === "completed" ? "Tu turno fue atendido." : `${ahead} ${ahead === 1 ? "persona" : "personas"} delante de ti`}</p>{client.status === "no_show" && <button type="button" onClick={() => { setClient(null); setNotice(""); }} className="mt-4 rounded-lg bg-rose-700 px-4 py-2 text-sm font-bold text-white hover:bg-rose-800">Generar un nuevo ticket</button>}</div>
-          : queue ? <form onSubmit={getTicket} className="mt-7 grid gap-3 sm:grid-cols-[1fr_auto]"><label className="sr-only" htmlFor="customer-name">Tu nombre</label><input id="customer-name" value={name} onChange={(event) => setName(event.target.value)} placeholder="Tu nombre" maxLength={100} required className="h-12 rounded-xl border border-stone-300 bg-white px-4 text-sm outline-none placeholder:text-stone-400 focus:border-stone-900 focus:ring-2 focus:ring-stone-900/10"/><button type="submit" disabled={busy || loading} className="h-12 rounded-xl bg-lime-300 px-6 text-sm font-bold text-stone-950 hover:bg-lime-200 disabled:cursor-wait disabled:opacity-60">{busy ? "Preparando…" : "Obtener mi turno"}</button></form>
-          : !loading && <p className="mt-7 rounded-xl bg-amber-50 px-4 py-3 text-sm text-amber-950">Todavía no hay una fila abierta. El anfitrión puede configurarla desde el panel.</p>}
-        {loading && <p className="mt-4 text-xs text-stone-500">Conectando con la fila…</p>}{error && <p role="alert" className="mt-4 rounded-xl bg-rose-50 px-4 py-3 text-sm text-rose-800">{error}</p>}{notice && !client && <p role="status" className="mt-4 rounded-xl bg-amber-50 px-4 py-3 text-sm text-amber-900">{notice}</p>}{!client && queue && <p className="mt-4 text-xs leading-5 text-stone-500">Tu ticket se guarda en este dispositivo para consultar tu posición.</p>}
-      </section><footer className="mt-7 text-center text-xs text-stone-400">QueueZero · Menos fila. Más vida.</footer>
-    </div></main>
+    <main>
+      <header className="site-header page-shell">
+        <Link className="brand" href="/" aria-label="QueueZero, inicio">
+          <span className="brand-mark" aria-hidden="true"><i /><i /><i /></span>
+          <span>queue<span className="brand-light">zero</span></span>
+        </Link>
+        <nav className="header-nav" aria-label="Navegación principal">
+          <a href="#como-funciona">Cómo funciona</a>
+          <Link className="login-link" href="/turnos">Ver turnos <span aria-hidden="true">↗</span></Link>
+          <Link className="login-link" href="/login">Acceso para negocios <span aria-hidden="true">↗</span></Link>
+        </nav>
+      </header>
+
+      <section className="hero page-shell">
+        <div className="hero-copy">
+          <div className="eyebrow"><span className="pulse-dot" /> MENOS FILA. MÁS VIDA.</div>
+          <h1>Tu tiempo vale<br />más que una <span>fila.</span></h1>
+          <p className="hero-description">Pide tu turno virtual y sigue la fila en vivo. Únete solo a menos de 500 metros y dentro del horario de atención; llega cuando sea tu momento.</p>
+          <div className="hero-actions">
+            <a className="button button-dark" href="#buscar">Encontrar un negocio <span aria-hidden="true">↓</span></a>
+            <span className="distance-note"><span aria-hidden="true">◎</span> Turnos disponibles a 500 m</span>
+          </div>
+          <div className="social-proof"><div className="avatar-stack"><span>MG</span><span>JR</span><span>AL</span><b>+</b></div><span>Una mejor espera<br /><strong>para todos.</strong></span></div>
+        </div>
+
+        <div className="hero-visual" aria-label="Vista previa de un turno virtual">
+          <div className="visual-orbit orbit-one" /><div className="visual-orbit orbit-two" />
+          <div className="float-tag tag-top"><span className="mini-dot" /> Cerca de ti <b>· 320 m</b></div>
+          <div className="ticket-card">
+            <div className="ticket-top"><span className="ticket-logo">N</span><div><strong>Café Nómada</strong><small>San Salvador, ES</small></div><span className="open-label"><i /> Abierto</span></div>
+            <div className="ticket-rule" />
+            <div className="ticket-caption">TU TURNO VIRTUAL</div>
+            <div className="ticket-number">A<span>024</span></div>
+            <div className="ticket-bottom"><div><small>Personas delante</small><strong>03</strong></div><div><small>Espera aproximada</small><strong>12 <em>min</em></strong></div><span className="ticket-arrow">↗</span></div>
+          </div>
+          <div className="float-tag tag-bottom"><span className="live-wave"><i /><i /><i /></span> Tu turno avanza <b>en vivo</b></div>
+          <span className="visual-cross cross-a">✳</span><span className="visual-cross cross-b">✳</span>
+        </div>
+        <div className="hero-index">01 <span /> 03</div>
+      </section>
+
+      <section className="how-section" id="como-funciona">
+        <div className="page-shell how-inner">
+          <div className="section-heading"><div><div className="eyebrow eyebrow-muted">ASÍ DE FÁCIL</div><h2>La fila, <span>sin la fila.</span></h2></div><p>Tres pasos para recuperar<br />tu tiempo.</p></div>
+          <div className="steps-grid">{steps.map((step) => <article className="step-card" key={step.number}><div className="step-top"><span className="step-icon">{step.icon}</span><span>{step.number}</span></div><h3>{step.title}</h3><p>{step.copy}</p><span className="step-line" /></article>)}</div>
+        </div>
+      </section>
+
+      <section className="action-section page-shell" id="buscar">
+        <div className="action-intro"><div className="eyebrow eyebrow-muted">EMPIEZA POR AQUÍ</div><h2>¿Qué necesitas<br />hacer hoy?</h2><p>Encuentra un lugar o administra tu propio espacio.</p></div>
+        <div className="action-cards">
+          <div className="search-card">
+            <div className="card-heading"><div><span className="card-kicker">PARA CLIENTES</span><h3>Encuentra tu lugar</h3></div><span className="card-icon search-icon" aria-hidden="true">⌕</span></div>
+            <label className="search-box"><span aria-hidden="true">⌕</span><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Busca una empresa o tienda" aria-label="Buscar empresa o tienda" /><kbd>⌘ K</kbd></label>
+            <div className="results-header"><span>{search ? "RESULTADOS" : "CERCA DE TI"}</span><span>{connected ? "EN VIVO" : "VISTA PREVIA"} <i className={connected ? "live-dot" : "preview-dot"} /></span></div>
+            <div className="business-list" aria-live="polite">
+              {loading ? <div className="empty-state">Buscando lugares…</div> : filtered.length ? filtered.slice(0, 3).map((business) => <Link className="business-row" href={`/q/${business.slug}`} key={business.id}><span className="business-avatar">{business.name.slice(0, 1).toUpperCase()}</span><span className="business-info"><strong>{business.name}</strong><small>{business.category}{business.demo ? " · Ejemplo" : ""}</small></span><span className={business.open ? "business-status" : "business-status closed"}><i />{business.open ? business.wait : "Cerrado"}</span><span className="row-arrow">↗</span></Link>) : <div className="empty-state">No encontramos lugares con “{search}”. Prueba otro nombre.</div>}
+            </div>
+            <p className="search-footnote"><span>◎</span> Solo puedes unirte a una fila cuando estés a menos de 500 m.</p>
+          </div>
+          <div className="host-card"><div className="host-decoration">Q<span>0</span></div><div className="host-content"><span className="card-kicker">PARA NEGOCIOS</span><h3>Tu fila también<br />puede ser inteligente.</h3><p>Organiza tus turnos, atiende mejor y deja que tus clientes esperen donde quieran.</p><Link className="button button-lime" href="/login">Soy anfitrión / Gestionar mi fila <span aria-hidden="true">↗</span></Link></div><div className="host-footer"><span>QUEUEZERO PARA EQUIPOS</span><span>→</span></div></div>
+        </div>
+      </section>
+
+      <footer className="site-footer page-shell"><Link className="brand footer-brand" href="/"><span className="brand-mark" aria-hidden="true"><i /><i /><i /></span><span>queue<span className="brand-light">zero</span></span></Link><span>© 2026 QueueZero. Tu tiempo, de vuelta.</span><span>HECHO PARA ESPERAR MENOS <span className="footer-heart">✳</span></span></footer>
+    </main>
   );
 }
