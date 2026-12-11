@@ -3,6 +3,7 @@ create extension if not exists pgcrypto;
 
 create table if not exists public.queues (
   id uuid primary key default gen_random_uuid(),
+  -- Diseño actual: una fila por anfitrión. /dashboard usa maybeSingle() y no tiene selector de filas.
   owner_id uuid not null unique references auth.users (id) on delete cascade,
   slug text not null unique,
   business_name text not null,
@@ -65,8 +66,16 @@ create policy "Owners can update their queue" on public.queues
   with check ((select auth.uid()) = owner_id);
 
 drop policy if exists "Anyone can read tickets" on public.tickets;
-create policy "Anyone can read tickets" on public.tickets
-  for select to anon, authenticated using (true);
+drop policy if exists "Valid queue tickets are readable" on public.tickets;
+create policy "Valid queue tickets are readable" on public.tickets
+  for select to anon, authenticated
+  using (exists (
+    select 1
+    from public.queues q
+    where q.id = tickets.queue_id
+      and q.slug is not null
+      and length(btrim(q.slug)) > 0
+  ));
 
 drop policy if exists "Queue owners can update tickets" on public.tickets;
 create policy "Queue owners can update tickets" on public.tickets
@@ -79,6 +88,13 @@ create policy "Queue owners can update tickets" on public.tickets
     select 1 from public.queues q
     where q.id = tickets.queue_id and q.owner_id = (select auth.uid())
   ));
+
+comment on policy "Valid queue tickets are readable" on public.tickets is
+  'Public Postgres Changes are retained for client and kiosk views. App selects must filter by queue_id. RLS cannot enforce that a request includes a query filter.';
+
+-- RLS controls row visibility, not whether a PostgREST request included a queue_id filter.
+-- Keep every application ticket query scoped to one known queue; this policy rejects tickets
+-- without a valid public queue and the UPDATE policy above restricts mutations to its owner.
 
 grant select on public.queues, public.tickets to anon, authenticated;
 grant insert, update on public.queues to authenticated;
