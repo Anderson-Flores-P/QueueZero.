@@ -86,12 +86,12 @@ button,input{font:inherit}
 @media(max-width:900px){.host-kpi-grid{grid-template-columns:repeat(3,minmax(0,1fr))}}
 @media(max-width:640px){.host-kpi-panel{padding:17px}.host-kpi-heading{align-items:flex-start;flex-direction:column}.host-kpi-actions{width:100%;justify-content:flex-start}.host-kpi-actions button{flex:1}.host-kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.host-kpi-card:last-child{grid-column:1/-1}.close-day-dialog{padding:21px}}
 
-/* Center the kiosk QR in its full panel while keeping the fixed screen compact. */
-.kiosk-join{grid-template-columns:minmax(0,1fr);grid-template-rows:auto 1fr;justify-items:center;align-content:center;gap:clamp(3px,.8vh,8px);padding:clamp(8px,1vw,16px) 16px 25px;text-align:center}
-.kiosk-join>div:first-child{width:100%;text-align:center}
-.kiosk-join h2{margin:5px 0 3px}
-.kiosk-qr{justify-self:center;align-self:center;padding:6px}
-.kiosk-qr svg{width:clamp(100px,10vw,136px)}
-.kiosk-join-url{right:0;left:0;bottom:7px;text-align:center}
-@media(max-height:760px){.kiosk-join{grid-template-rows:auto auto;gap:3px;padding:6px 12px 20px}.kiosk-join h2{margin:3px 0;font-size:16px;line-height:1}.kiosk-join p{display:none}.kiosk-qr{padding:4px}.kiosk-qr svg{width:clamp(92px,8vw,100px)}}
-@media(max-width:560px){.kiosk-join{grid-template-columns:minmax(0,1fr);grid-template-rows:auto auto;gap:2px;padding:5px 6px 15px}.kiosk-join h2{font-size:11px}.kiosk-join p{display:none}.kiosk-qr{padding:3px}.kiosk-qr svg{width:clamp(56px,16vw,70px)}.kiosk-join-url{bottom:3px;font-size:5px}}
+/* Keep the kiosk copy on the left and give the QR the largest safe space on the right. */
+.kiosk-join{position:relative;grid-template-columns:minmax(0,1fr) auto;grid-template-rows:1fr;align-items:center;justify-items:stretch;align-content:center;gap:clamp(8px,1.4vw,18px);padding:clamp(10px,1.7vw,18px) clamp(12px,1.8vw,21px) 26px;text-align:left}
+.kiosk-join>div:first-child{min-width:0;width:auto;text-align:left}
+.kiosk-join h2{margin:7px 0 4px}
+.kiosk-qr{justify-self:end;align-self:center;padding:6px}
+.kiosk-qr svg{width:clamp(110px,min(11vw,19vh),150px)}
+.kiosk-join-url{right:12px;left:12px;bottom:7px;text-align:right}
+@media(max-height:760px){.kiosk-join{grid-template-columns:minmax(0,1fr) auto;grid-template-rows:1fr;gap:8px;padding:8px 12px 22px}.kiosk-join h2{margin:3px 0;font-size:16px;line-height:1.1}.kiosk-join p{font-size:8px}.kiosk-qr{padding:4px}.kiosk-qr svg{width:clamp(110px,min(11vw,19vh),142px)}}
+@media(max-width:560px){.kiosk-join{grid-template-columns:minmax(0,1fr) auto;grid-template-rows:1fr;gap:6px;padding:7px 8px 19px}.kiosk-join h2{font-size:11px}.kiosk-join p{display:none}.kiosk-qr{padding:3px}.kiosk-qr svg{width:clamp(78px,min(22vw,19vh),118px)}.kiosk-join-url{right:8px;left:8px;bottom:3px;font-size:5px}}
