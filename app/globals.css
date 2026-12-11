@@ -88,7 +88,7 @@ button,input{font:inherit}
 
 /* Keep the kiosk copy on the left and give the QR the largest safe space on the right. */
 .kiosk-join{position:relative;grid-template-columns:minmax(0,min(180px,48%)) auto;grid-template-rows:1fr;justify-content:center;align-items:center;justify-items:stretch;align-content:center;gap:clamp(8px,1vw,14px);padding:clamp(10px,1.7vw,18px) clamp(12px,1.8vw,21px) 26px;text-align:left}
-.kiosk-join>div:first-child{min-width:0;width:auto;text-align:left}
+.kiosk-join>div:first-child{min-width:0;width:auto;text-align:left;transform:translateX(-10px)}
 .kiosk-join h2{margin:7px 0 4px}
 .kiosk-qr{justify-self:end;align-self:center;padding:6px}
 .kiosk-qr svg{width:clamp(110px,min(11vw,19vh),150px)}
